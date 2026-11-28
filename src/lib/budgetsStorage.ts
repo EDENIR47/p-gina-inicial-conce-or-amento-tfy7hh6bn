@@ -1443,7 +1443,12 @@ export function getStoredCompositions() {
  */
 export function saveStoredCompositions(compositions: any[]) {
   if (typeof window === 'undefined') return
-  localStorage.setItem(STORAGE_KEYS_BUDGETS.COMPOSITIONS_LIBRARY, JSON.stringify(compositions))
+  // Rede de proteção (regra v0.0.189): NENHUM caminho de gravação persiste
+  // cópias repetidas (mesma descrição normalizada + unidade + especialidade).
+  localStorage.setItem(
+    STORAGE_KEYS_BUDGETS.COMPOSITIONS_LIBRARY,
+    JSON.stringify(dedupeCompositions(compositions)),
+  )
 }
 
 /**
