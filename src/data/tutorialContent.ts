@@ -42,7 +42,7 @@ export const TUTORIAL_STEPS: TutorialStepContent[] = [
       'O código é gerado automaticamente no formato ORC-AAAA-XXX (ano + número sequencial) — não é preciso inventar código.',
       'O orçamento recém-criado já abre pronto para receber as etapas e os dados do cliente.',
     ],
-    tip: 'Existe também o botão "✨ Gerar com IA", que monta uma proposta inicial a partir de um texto seu. Sempre revise todo o conteúdo gerado antes de usar.',
+    tip: 'Existe também o botão "✨ Gerar com IA", que monta uma proposta inicial a partir de um texto seu. A geração traz SOMENTE a estrutura (etapas, serviços e insumos) com os valores em branco — os preços você digita depois. Sempre revise todo o conteúdo gerado antes de usar.',
   },
   {
     number: 3,

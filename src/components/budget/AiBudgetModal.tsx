@@ -45,7 +45,7 @@ import {
 } from '@/types/budgetEngine'
 import { getBudgetDeadline } from '@/lib/formatters'
 import { BRAZIL_STATES_LIST, BRAZIL_STATES_CHARGES } from '@/lib/chargesData'
-import { DEFAULT_BDI_CONFIG, calculateFullBudget } from '@/lib/budgetEngine'
+import { DEFAULT_BDI_CONFIG, calculateFullBudget, calculateTcuBdi } from '@/lib/budgetEngine'
 import { UnitSelect } from './UnitSelect'
 import { getStoredCompositions, saveSingleBudget } from '@/lib/budgetsStorage'
 import { generateNextBudgetCodeForCurrentYear } from '@/lib/budgetCodeGenerator'
@@ -262,7 +262,11 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
                   const serviceId = `srv-ai-${Date.now()}-${sIdx + 1}-${svIdx + 1}`
 
                   // Verifica se a composição já existe na biblioteca canônica para enriquecer insumos
-                  let matchedComp = library.find(
+                  // REGRA CONCE (pedido do usuário): a geração NÃO herda preços de
+                  // composições da biblioteca — a IA monta apenas a ESTRUTURA (etapas,
+                  // serviços e insumos) e TODOS os custos saem zerados para o usuário
+                  // preencher depois, manualmente (composição, importação ou digitação).
+                  const matchedComp = library.find(
                     (c) =>
                       c.code.toLowerCase() === (srv.composition?.code || '').toLowerCase() ||
                       c.description
@@ -273,14 +277,13 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
                   let comp: BudgetComposition
                   if (matchedComp) {
                     comp = JSON.parse(JSON.stringify(matchedComp))
-                    // Garante que cada insumo da biblioteca CONCE canônica tenha source definida
+                    // Estrutura da biblioteca é aproveitada (descrição/unidade/coeficientes),
+                    // mas cada insumo sai SEM VALOR: custo 0,00 e pendente de preenchimento.
                     comp.inputs = (comp.inputs || []).map((inp) => ({
                       ...inp,
-                      source:
-                        inp.source ||
-                        (comp.source === 'CONCE' ? 'Biblioteca CONCE' : comp.source) ||
-                        'SINAPI',
-                      sourceStatus: inp.sourceStatus || 'valido',
+                      unitCost: 0,
+                      source: 'sem fonte — preencher manualmente',
+                      sourceStatus: 'sem_fonte' as const,
                     }))
                   } else {
                     const rawComp = srv.composition || {}
@@ -312,24 +315,25 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
                               category: inp.category || 'material',
                               coefficient:
                                 Number(inp.coefficient) > 0 ? Number(inp.coefficient) : 1,
-                              unitCost: isWithoutSource ? 0 : rawCost,
-                              source: isWithoutSource
-                                ? 'sem fonte — preencher manualmente'
-                                : rawSource || compSource,
-                              sourceStatus: isWithoutSource ? 'sem_fonte' : 'valido',
+                              // REGRA CONCE (pedido do usuário): a IA cria SOMENTE a ESTRUTURA do
+                              // orçamento — nenhum valor monetário vem preenchido. Todos os insumos
+                              // saem com custo 0,00 e o preço é digitado depois pelo usuário.
+                              unitCost: 0,
+                              source: 'sem fonte — preencher manualmente',
+                              sourceStatus: 'sem_fonte',
                             }
                           })
                         : [
                             {
                               id: `inp-ai-${Date.now()}-${sIdx}-${svIdx}-1`,
-                              code: 'SINAPI-88309',
-                              description: 'Pedreiro de obras com encargos complementares',
-                              unit: 'h',
-                              category: 'mao_de_obra',
-                              coefficient: 1.2,
-                              unitCost: 26.5,
-                              source: 'SINAPI',
-                              sourceStatus: 'valido',
+                              code: 'INS-ESTRUTURA-01',
+                              description: 'Insumo da estrutura — preencher custo manualmente',
+                              unit: srv.unit || 'm²',
+                              category: 'material',
+                              coefficient: 1.0,
+                              unitCost: 0,
+                              source: 'sem fonte — preencher manualmente',
+                              sourceStatus: 'sem_fonte',
                             },
                             {
                               id: `inp-ai-${Date.now()}-${sIdx}-${svIdx}-2`,
@@ -365,7 +369,9 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
                       `${String(sIdx + 1).padStart(2, '0')}.${String(svIdx + 1).padStart(2, '0')}`,
                     description: srv.description || 'Serviço de engenharia civil',
                     unit: srv.unit || comp.unit || 'un',
-                    quantity: Number(srv.quantity) > 0 ? Number(srv.quantity) : 10,
+                    // Quantidade faz parte da estrutura, mas NÃO é inventada quando a IA
+                    // não a informou: fica 0 (em branco na planilha) para o usuário digitar.
+                    quantity: Number(srv.quantity) > 0 ? Number(srv.quantity) : 0,
                     composition: comp,
                     notes: srv.notes,
                   }
@@ -386,7 +392,17 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
       const isPublic = Boolean(
         parsedJson.isPublicWork || parsedJson.workName?.toLowerCase().includes('públic'),
       )
-      const suggestedBdi = Number(parsedJson.bdiPercent) || (isPublic ? 26.15 : 24.32)
+      // REGRA CONCE (pedido do usuário): o orçamento nasce SEM VALORES. O BDI não é
+      // chutado pela IA: é sempre recalculado pela fórmula TCU a partir dos
+      // componentes estruturais (adm., risco, seguros, financeiro, lucro, impostos).
+      const suggestedBdi = calculateTcuBdi({
+        administrationCentral: DEFAULT_BDI_CONFIG.administrationCentral,
+        risk: DEFAULT_BDI_CONFIG.risk,
+        insuranceAndGuarantee: DEFAULT_BDI_CONFIG.insuranceAndGuarantee,
+        financialExpenses: DEFAULT_BDI_CONFIG.financialExpenses,
+        profit: DEFAULT_BDI_CONFIG.profit,
+        taxesTotal: DEFAULT_BDI_CONFIG.taxes.totalTaxes,
+      }).bdiPercent
 
       const constructedBudget: FullBudget = {
         id: `budget-ai-${Date.now()}`,
@@ -401,33 +417,35 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
         validityDays: 30,
         commercialNotes:
           'Preços com tributação pelo Simples Nacional inclusa. Emissão de ART no CREA/RS.',
+        // REGRA CONCE (documentos gerados nunca usam fallbacks hard-coded de
+        // cliente/obra): campos não informados pelo prompt ficam EM BRANCO.
         client: {
-          name: parsedJson.clientName || 'Cliente Modelo CONCE',
-          document: isPublic ? '46.379.400/0001-50' : '42.871.932/0001-50',
-          email: 'contato@cliente.com.br',
-          phone: '(11) 3455-8900',
-          address: 'Av. Paulista, 1000',
-          city: parsedJson.city || 'São Paulo',
+          name: parsedJson.clientName || '',
+          document: '',
+          email: '',
+          phone: '',
+          address: '',
+          city: parsedJson.city || '',
           state: parsedJson.state || selectedUf,
         },
         work: {
-          name: parsedJson.workName || 'Empreendimento de Engenharia Civil',
-          address: 'Logradouro da Obra, nº 100',
-          city: parsedJson.city || 'São Paulo',
+          name: parsedJson.workName || '',
+          address: '',
+          city: parsedJson.city || '',
           state: parsedJson.state || selectedUf,
           description: parsedJson.description || trimmed,
-          deadlineMonths: Number(parsedJson.deadlineMonths) || 6,
+          deadlineMonths: Number(parsedJson.deadlineMonths) || 0,
           startDate: datePart,
-          totalAreaM2: Number(parsedJson.totalAreaM2) || 150,
+          totalAreaM2: Number(parsedJson.totalAreaM2) || 0,
         },
         publicWork: {
           enabled: isPublic,
-          tenderNumber: isPublic ? 'LIC-2025/001' : '',
-          contractNumber: isPublic ? 'CT-2025/101' : '',
-          agency: isPublic ? 'Prefeitura Municipal / Secretaria de Obras' : '',
+          tenderNumber: '',
+          contractNumber: '',
+          agency: '',
           modality: 'Concorrência',
           sinapiReferenceMonth: `04/2025 ${isRelieved ? 'com desoneração' : 'sem desoneração'}`,
-          hasDisallowanceClause: true,
+          hasDisallowanceClause: isPublic,
         },
         chargesConfig: {
           uf: selectedUf,
