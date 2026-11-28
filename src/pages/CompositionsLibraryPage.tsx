@@ -31,6 +31,7 @@ import {
   purgeRemovedCompositionInputRecord,
 } from '@/lib/budgetsStorage'
 import { getConsolidatedSinapiCatalog, getSinapiImportMetadata } from '@/lib/sinapiStorage'
+import { getCompositionDedupeKey, generateCompositionCode } from '@/lib/compositionDedupe'
 import { getPbAuthSession, getCurrentPbUser, isPbAuthenticated } from '@/services/authService'
 import {
   fetchAndMergeSharedCompositions,
@@ -157,14 +158,52 @@ export const CompositionsLibraryPage: React.FC = () => {
       compWithOwner.createdByUserName = session?.name || pbUser?.email || undefined
     }
 
-    const exists = !!existingComp
+    // Prevenção de duplicatas (regra v0.0.189): já existe composição com a mesma
+    // descrição normalizada + unidade + especialidade? Atualiza a existente em vez
+    // de criar cópia (composição de outro usuário não é sobrescrita).
+    const savedKey = getCompositionDedupeKey(saved)
+    const duplicateTarget =
+      !existingComp && savedKey
+        ? compositions.find((c) => getCompositionDedupeKey(c) === savedKey)
+        : undefined
+
+    if (
+      duplicateTarget &&
+      (duplicateTarget as any).createdByUserId &&
+      (duplicateTarget as any).createdByUserId !== myId
+    ) {
+      showToast(
+        `Já existe a composição ${duplicateTarget.code} com esta descrição e unidade (criada por outro colaborador). Use "Duplicar" se precisar de uma versão própria.`,
+      )
+      setEditModalState({ isOpen: false, composition: null })
+      return
+    }
+
+    const target = duplicateTarget || (existingComp ? saved : null)
     let updated: BudgetComposition[]
-    if (exists) {
+    if (target && target !== saved) {
+      // Atualiza a composição existente preservando id/código/dono originais
+      const mergedSave: any = {
+        ...saved,
+        id: target.id,
+        code: target.code,
+        createdByUserId: (target as any).createdByUserId || compWithOwner.createdByUserId,
+        createdByUserName: (target as any).createdByUserName || compWithOwner.createdByUserName,
+      }
+      updated = compositions.map((c) => (c.id === target.id ? mergedSave : c))
+      showToast(`Composição ${target.code} atualizada com sucesso!`)
+      Object.assign(saved, mergedSave)
+    } else if (existingComp) {
       updated = compositions.map((c) => (c.id === saved.id ? saved : c))
       showToast(`Composição ${saved.code} atualizada com sucesso!`)
     } else {
-      updated = [compWithOwner, ...compositions]
-      showToast(`Composição ${saved.code} cadastrada com sucesso!`)
+      // Nova composição: garante código com sufixo sequencial/único (nunca "CONCE-CPU-" vazio)
+      const finalCode = generateCompositionCode(compWithOwner.code, updated)
+      compWithOwner.code = finalCode
+      compWithOwner.id = `comp-${Date.now()}`
+      const nextList = [compWithOwner, ...compositions]
+      updated = nextList
+      showToast(`Composição ${finalCode} cadastrada com sucesso!`)
     }
     updateCompositionsList(updated)
 

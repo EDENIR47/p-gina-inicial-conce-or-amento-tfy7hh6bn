@@ -18,6 +18,7 @@ import {
   resequenceBudgetStages,
 } from './budgetEngine'
 import { BRAZIL_STATES_CHARGES } from './chargesData'
+import { dedupeCompositions } from './compositionDedupe'
 
 export const STORAGE_KEYS_BUDGETS = {
   FULL_BUDGETS: 'conce_full_budgets',
@@ -1417,7 +1418,13 @@ export function getStoredCompositions() {
     try {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed
+        // Limpeza local (regra v0.0.189): remove cópias repetidas (mesma descrição
+        // normalizada + unidade + especialidade), mantendo a mais recente.
+        const deduped = dedupeCompositions(parsed)
+        if (deduped.length !== parsed.length) {
+          saveStoredCompositions(deduped)
+        }
+        return deduped
       }
     } catch {
       // Ignora erro e regenera

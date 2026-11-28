@@ -14,6 +14,7 @@ import {
   saveStoredCompositions,
   isGenericCompositionCode,
 } from '@/lib/budgetsStorage'
+import { dedupeCompositions, getCompositionDedupeKey } from '@/lib/compositionDedupe'
 import { getCurrentPbUser } from '@/services/authService'
 import type { BudgetComposition } from '@/types/budgetEngine'
 
@@ -140,12 +141,14 @@ export function compositionToCloudPayload(comp: any, ownerId: string) {
  * Busca TODAS as composições do cloud (de todos os usuários) e mescla com a
  * biblioteca local. Composição do cloud vence por versão/updatedAt; composições
  * locais que não existem no cloud são preservadas (e o chamador pode subi-las).
+ * Ao final, deduplica por descrição normalizada + unidade + especialidade
+ * (regra v0.0.189): a cópia mais recente vence; empate prefere o cloud.
  */
 export async function fetchAndMergeSharedCompositions(): Promise<{
   merged: any[]
   cloudOnly: any[]
 }> {
-  const local = getStoredCompositions() as any[]
+  const local = dedupeCompositions(getStoredCompositions() as any[]) as any[]
   let cloudRecords: CloudComposicaoRecord[] = []
 
   // Busca TODAS as páginas do cloud (de todos os usuários, sem filtro por dono).
@@ -243,6 +246,10 @@ export async function fetchAndMergeSharedCompositions(): Promise<{
     if (!coveredLocal.has(c)) merged.push(c)
   }
 
+  // Dedupe final (regra v0.0.189): descrição normalizada + unidade + especialidade.
+  // Cloud entra primeiro na lista; empate de recência prefere o cloud.
+  const deduped = dedupeCompositions(merged)
+
   const cloudOnly = cloudComps.filter(
     (cc) =>
       !local.some(
@@ -252,20 +259,22 @@ export async function fetchAndMergeSharedCompositions(): Promise<{
       ),
   )
 
-  return { merged, cloudOnly }
+  return { merged: deduped, cloudOnly }
 }
 
 /**
  * Persiste a biblioteca mesclada no localStorage (cache para leitura síncrona).
  */
 export function saveMergedCompositionsCache(merged: any[]) {
-  const safe = (merged || []).filter((c) => c && c.code && c.description)
+  const safe = dedupeCompositions((merged || []).filter((c) => c && c.code && c.description))
   saveStoredCompositions(safe)
 }
 
 /**
  * Envia ao cloud as composições locais reais (não SINAPI) que ainda não existem lá.
  * Idempotente: composição existente (por id/local_id/code) não é recriada.
+ * CANDIDATOS também passam por dedupe (descrição normalizada + unidade +
+ * especialidade): apenas a cópia mais recente de cada grupo é enviada.
  */
 /**
  * Localiza de forma segura se uma composição local já existe nos registros do cloud.
@@ -342,13 +351,24 @@ export async function saveSingleCompositionToCloud(
   let cloudRecords: CloudComposicaoRecord[] = []
   try {
     cloudRecords = (await pb.collection('composicoes').getFullList({
-      fields: 'id,code,local_id,user,description,updated',
+      fields: 'id,code,local_id,user,description,specialty,unit,updated',
     })) as unknown as CloudComposicaoRecord[]
   } catch {
     return { success: false }
   }
 
-  const match = findMatchingCloudRecord(comp, cloudRecords)
+  // 3. Casamento pela chave de dedupe (regra v0.0.189): mesma descrição
+  // normalizada + unidade + especialidade é a MESMA composição — não cria cópia.
+  // (findMatchingCloudRecord cobre id/local_id/código; para código genérico tipo
+  // "CONCE-CPU-", a chave de dedupe é o que impede a duplicação.)
+  const dedupeKey = getCompositionDedupeKey(comp)
+  const match =
+    findMatchingCloudRecord(comp, cloudRecords) ||
+    cloudRecords.find((r) => {
+      const candidate = cloudRecordToComposition(r)
+      return candidate.description ? getCompositionDedupeKey(candidate) === dedupeKey : false
+    })
+
   if (match) {
     if (match.user === currentUserId) {
       await pb.collection('composicoes').update(match.id, payload)
@@ -358,7 +378,7 @@ export async function saveSingleCompositionToCloud(
     return { success: false }
   }
 
-  // 3. Não existe no cloud: cria novo registro
+  // 4. Não existe no cloud: cria novo registro
   const created = await pb.collection('composicoes').create(payload)
   return { success: true, cloudId: created.id, isNew: true }
 }
@@ -418,13 +438,15 @@ export async function pushLocalCompositionsToCloud(onProgress?: (step: string) =
   // (ou criadas localmente por ele sem dono marcado). NUNCA recriar/reenviar composições
   // cujo dono seja outro usuário (createdByUserId !== ownerId).
   // Também não sobe os 6 templates estáticos SINAPI intocados.
-  const candidates = local.filter((c) => {
-    if (!c || !c.code || !c.description) return false
-    const creatorId = (c as any).createdByUserId
-    if (creatorId && creatorId !== ownerId) return false
-    if (!creatorId && CANONICAL_BUILTIN_IDS.has(c.id)) return false
-    return true
-  })
+  const candidates = dedupeCompositions(
+    local.filter((c) => {
+      if (!c || !c.code || !c.description) return false
+      const creatorId = (c as any).createdByUserId
+      if (creatorId && creatorId !== ownerId) return false
+      if (!creatorId && CANONICAL_BUILTIN_IDS.has(c.id)) return false
+      return true
+    }),
+  )
   if (candidates.length === 0) return { uploaded: 0, updated: 0 }
 
   let cloudRecords: CloudComposicaoRecord[] = []
@@ -440,8 +462,20 @@ export async function pushLocalCompositionsToCloud(onProgress?: (step: string) =
   let updated = 0
   let cacheModified = false
 
+  // Chave de dedupe de cada candidato (descrição normalizada + unidade + especialidade).
+  const dedupeKeys = new Map(candidates.map((c) => [c, getCompositionDedupeKey(c)]))
+
   for (const comp of candidates) {
-    const match = findMatchingCloudRecord(comp, cloudRecords)
+    // Dedupe (regra v0.0.189): para código genérico tipo "CONCE-CPU-", casa também
+    // pela descrição normalizada + unidade — evita criar cópia do mesmo serviço.
+    const match =
+      findMatchingCloudRecord(comp, cloudRecords) ||
+      cloudRecords.find((r) => {
+        const candidate = cloudRecordToComposition(r)
+        return candidate.description
+          ? getCompositionDedupeKey(candidate) === dedupeKeys.get(comp)
+          : false
+      })
 
     if (match) {
       // Se existe e pertence a este usuário, atualiza se necessário

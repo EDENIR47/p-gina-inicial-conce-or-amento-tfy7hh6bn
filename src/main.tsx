@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import App from './App.tsx'
 import './main.css'
 import { runAbcTests } from './lib/abcAnalysis.test'
+import { runCompositionDedupeTests } from './lib/compositionDedupe.test'
 import { purgeTestBudgetsFromStorage } from './lib/budgetsStorage'
 import { purgeTestIntelligenceData } from './lib/intelligenceStorage'
 import { clearDemoData } from './lib/mockData'
@@ -31,6 +32,13 @@ if (import.meta.env.DEV) {
   const result = runAbcTests()
   if (!result.passed) {
     console.error('Falha nos testes da Curva ABC:', result.details)
+  }
+  // Verificação da deduplicação de composições (regra v0.0.189)
+  const dedupeFailures = runCompositionDedupeTests()
+  if (dedupeFailures > 0) {
+    console.error(
+      `Falha nos testes de deduplicação de composições: ${dedupeFailures} verificação(ões).`,
+    )
   }
 }
 
