@@ -2,12 +2,19 @@
  * CONCE — Serviço de Engenharia e Consultoria LTDA
  * Modal de Geração de Orçamento por Prompt com IA (Skip Cloud Native Agent)
  *
- * Fluxo:
+ * Fluxo (v0.0.188 — geração SIMPLIFICADA, apenas ESTRUTURA):
  * 1. Entrada de Prompt em linguagem natural com chips de exemplos prontos e parâmetros auxiliares (UF, Regime, Referência).
- * 2. Processamento via Agente Skip Cloud conce-budget-agent.
- * 3. Revisão prévia editável completa: resumo financeiro TCU/SINAPI, árvore de etapas/serviços/composições/insumos,
- *    ajuste de quantidades/valores/BDI, e botões "Salvar como orçamento" ou "Descartar".
+ * 2. Processamento via Agente Skip Cloud conce-budget-agent — a IA NÃO pesquisa preços
+ *    (SINAPI, SICRO, web ou qualquer fonte externa): apenas ORGANIZA a estrutura do
+ *    orçamento (etapas, EAP, serviços, composições e insumos) com base no prompt e nas
+ *    estruturas de orçamentos existentes na plataforma. Nenhum valor monetário é preenchido.
+ * 3. Parsing resiliente da resposta (src/lib/aiJson.ts): JSON truncado é reparado
+ *    automaticamente; falhas viram mensagem amigável em português — o erro técnico cru
+ *    ("Expected ',' or ']' after array element...") nunca chega ao usuário.
+ * 4. Revisão prévia editável completa: resumo, árvore de etapas/serviços/composições/insumos,
+ *    ajuste de quantidades/BDI, e botões "Salvar como orçamento" ou "Descartar".
  */
+import { parseAiJson, AI_JSON_INCOMPLETE_MESSAGE, AiJsonError } from '@/lib/aiJson'
 
 import React, { useState, useMemo } from 'react'
 import {
@@ -231,23 +238,9 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
         throw new Error('O agente de IA retornou uma resposta sem conteúdo utilizável.')
       }
 
-      // Extração de JSON do markdown ou texto puro
-      let parsedJson: any = null
-      try {
-        const jsonMatch = content.match(/```(?:json)?\s*([\s\S]*?)```/)
-        const jsonText = jsonMatch ? jsonMatch[1].trim() : content.trim()
-        parsedJson = JSON.parse(jsonText)
-      } catch (parseErr) {
-        // Tentativa de localizar { e } mais externos
-        const firstBrace = content.indexOf('{')
-        const lastBrace = content.lastIndexOf('}')
-        if (firstBrace !== -1 && lastBrace !== -1) {
-          const rawSlice = content.substring(firstBrace, lastBrace + 1)
-          parsedJson = JSON.parse(rawSlice)
-        } else {
-          throw new Error('A resposta da IA não continha a estrutura JSON esperada.')
-        }
-      }
+      // Parsing RESILIENTE: extrai o JSON (mesmo dentro de markdown/texto) e repara
+      // respostas truncadas/incompletas. Nunca propaga o erro técnico do JSON.parse.
+      const parsedJson = parseAiJson<Record<string, any>>(content)
 
       // Normaliza o objeto retornado no modelo FullBudget da CONCE
       const library = getStoredCompositions()
@@ -510,9 +503,18 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
 
       setStep('review')
     } catch (err: any) {
+      // Nunca mostrar o erro técnico cru (ex.: "Expected ',' or ']' after array
+      // element in JSON at position 9962") para o usuário — a IA pode devolver
+      // JSON truncado; o parseAiJson já repara, e o que sobrar vira mensagem amigável.
+      const rawMessage = typeof err?.message === 'string' ? err.message : ''
+      const isTechnicalError =
+        !rawMessage || /position|column\s|line \d|expected|unexpected|token|json/i.test(rawMessage)
       setErrorMessage(
-        err?.message ||
-          'Falha na comunicação com o servidor de IA. Por favor, tente novamente em instantes.',
+        isTechnicalError
+          ? err instanceof AiJsonError
+            ? AI_JSON_INCOMPLETE_MESSAGE
+            : 'Não foi possível processar a geração. A resposta da IA veio incompleta ou o servidor não respondeu. Tente novamente ou simplifique o prompt.'
+          : rawMessage,
       )
       setStep('prompt')
     }
@@ -783,9 +785,13 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
                   </p>
                   <p className="text-xs text-[#171A1F]/70 leading-relaxed">
                     Descreva os detalhes da sua obra (tipo, área em m², serviços previstos, padrão
-                    de acabamento ou exigências de edital). O agente consulta o acervo canônico{' '}
-                    <strong>SINAPI/SICRO</strong> da CONCE, aplica a tabela de encargos sociais da
-                    UF selecionada e monta a árvore de 4 níveis completa com BDI TCU.
+                    de acabamento ou exigências de edital). O agente{' '}
+                    <strong>não pesquisa preços</strong> em SINAPI, SICRO, na web ou em qualquer
+                    fonte externa: apenas <strong>organiza a estrutura</strong> do orçamento (etapas
+                    → serviços → composições → insumos) com base no seu prompt e nas estruturas de
+                    orçamentos já existentes na plataforma. Nenhum valor monetário é preenchido — os
+                    custos ficam em R$ 0,00, pendentes de cotação, e o BDI é calculado pela fórmula
+                    TCU.
                   </p>
                 </div>
               </div>
@@ -988,9 +994,10 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
                   O Engenheiro de Custos IA está trabalhando...
                 </h3>
                 <p className="text-xs text-[#171A1F]/70 leading-relaxed">
-                  Consultando o banco canônico SINAPI/SICRO, estruturando a árvore de 4 níveis
-                  (Etapas → Serviços → Composições → Insumos), calculando os encargos para{' '}
-                  <strong>{selectedUf}</strong> e aplicando a fórmula de BDI TCU.
+                  Organizando a estrutura do orçamento a partir do seu prompt (árvore de 4 níveis:
+                  Etapas → Serviços → Composições → Insumos), sem pesquisa de preços em fontes
+                  externas. Ao final, encargos sociais para <strong>{selectedUf}</strong> e fórmula
+                  de BDI TCU — os valores você preenche depois.
                 </p>
               </div>
 
@@ -1019,11 +1026,10 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
                     </div>
                     <p className="text-xs text-[#171A1F]/80 leading-relaxed">
                       Em cumprimento à diretriz da CONCE, o agente de IA{' '}
-                      <strong>não inventou preços fictícios</strong> para itens sem referência nas
-                      tabelas SINAPI/SICRO/Biblioteca. Esses insumos vieram com{' '}
-                      <strong>custo R$ 0,00</strong> e destaque visual em Pumpkin Orange.
-                      Preencha-os manualmente abaixo ou autorize expressamente a gravação como
-                      pendência de cotação.
+                      <strong>não pesquisa nem inventa preços</strong> — ele monta apenas a
+                      estrutura. Esses insumos vieram com <strong>custo R$ 0,00</strong>, pendentes
+                      de cotação, e destaque visual em laranja. Preencha-os manualmente abaixo ou
+                      autorize expressamente a gravação como pendência de cotação.
                     </p>
                   </div>
                 </div>
@@ -1040,8 +1046,9 @@ export const AiBudgetModal: React.FC<AiBudgetModalProps> = ({
                       </span>
                     </div>
                     <p className="text-xs text-emerald-700 leading-relaxed">
-                      Todos os coeficientes e custos unitários foram mapeados a partir de bases
-                      oficiais (SINAPI/SICRO/Biblioteca CONCE). Nenhum preço foi arbitrado pela IA.
+                      Estrutura gerada a partir do seu prompt e das estruturas da plataforma. Nenhum
+                      preço foi pesquisado ou arbitrado pela IA — preencha os custos unitários dos
+                      insumos para valorizar o orçamento.
                     </p>
                   </div>
                 </div>

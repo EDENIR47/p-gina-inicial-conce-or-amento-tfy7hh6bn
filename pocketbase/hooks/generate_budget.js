@@ -6,20 +6,21 @@ routerAdd('POST', '/backend/v1/generate-budget', (e) => {
       return e.badRequestError('O prompt deve conter pelo menos 5 caracteres descrevendo a obra.')
     }
 
-    const uf = body.uf ? String(body.uf).trim().toUpperCase() : 'SP'
+    const uf = body.uf ? String(body.uf).trim().toUpperCase() : ''
     const taxRegime = body.taxRegime ? String(body.taxRegime).trim() : ''
-    const isRelieved = taxRegime === 'com_desoneracao' || Boolean(body.isRelieved)
-    const reference = body.reference ? String(body.reference).trim() : 'SINAPI'
-    const simplesDasRate = Number(body.simplesDasRate) || 0
 
-    const regimeLabel =
-      taxRegime === 'simples_nacional'
-        ? 'Simples Nacional (Regime operacional CONCE - encargos base sem desoneração / tributos unificados no DAS' +
-          (simplesDasRate > 0 ? ` com alíquota de ${simplesDasRate}%` : '') +
-          ')'
-        : isRelieved
-          ? 'Com desoneração (CPRB Lei 12.546/2011)'
-          : 'Sem desoneração (CLT)'
+    // v0.0.188 — geração por prompt é SIMPLES: a IA apenas ORGANIZA a
+    // estrutura do orçamento. Nenhuma pesquisa de preços (SINAPI, SICRO, web
+    // ou outra plataforma) e nenhum valor monetário — quem precifica depois é
+    // o engenheiro na planilha. Regra permanente da v0.0.187 preservada.
+    let regimeLabel = ''
+    if (taxRegime === 'simples_nacional') {
+      regimeLabel = 'Simples Nacional (regime operacional CONCE)'
+    } else if (taxRegime === 'com_desoneracao') {
+      regimeLabel = 'Com desoneração (CPRB)'
+    } else if (taxRegime && taxRegime !== 'sem_desoneracao') {
+      regimeLabel = taxRegime
+    }
 
     // Resolver ID de usuário para a persistência da conversa do agente
     let userId = e.auth?.id
@@ -33,25 +34,16 @@ routerAdd('POST', '/backend/v1/generate-budget', (e) => {
     }
 
     const userMessage =
-      'Elabore a planilha orçamentária detalhada para a seguinte solicitação de obra civil:\n' +
+      'Organize a ESTRUTURA do orçamento (etapas, serviços, composições e insumos) para a seguinte obra civil:\n' +
       'PROMPT DO ENGENHEIRO: ' +
       prompt +
-      '\n' +
-      'PARÂMETROS ADICIONAIS:\n' +
-      '- UF da obra (para encargos sociais): ' +
-      uf +
-      '\n' +
-      '- Regime tributário da empresa executora: ' +
-      regimeLabel +
-      '\n' +
-      '- Base de composições de referência principal: ' +
-      reference +
       '\n\n' +
-      'DIRETRIZ INEGOCIÁVEL SOBRE FONTES DE PREÇOS:\n' +
-      '- NUNCA invente ou chute valores de custos unitários.\n' +
-      '- Todo insumo deve conter o campo "source" explicitando sua fonte ("SINAPI", "SICRO", "Biblioteca CONCE").\n' +
-      '- Quando um insumo não constar em fonte oficial comprovada, atribua unitCost: 0, source: "sem fonte — preencher manualmente" e sourceStatus: "sem_fonte".\n' +
-      '- Retorne APENAS o JSON válido estruturado de acordo com as especificações exigidas, contendo as etapas, serviços, composições e insumos.'
+      'DIRETRIZES INEGOCIÁVEIS:\n' +
+      '- Apenas ORGANIZE a estrutura com base neste prompt e nas estruturas de orçamento da plataforma. NÃO pesquise, NÃO consulte tabelas de preços (SINAPI, SICRO, internet ou qualquer fonte externa) e NÃO preencha valor monetário algum.\n' +
+      '- Todo insumo vem SEMPRE com unitCost: 0, source: "sem fonte — preencher manualmente" e sourceStatus: "sem_fonte". Os preços são digitados depois pelo engenheiro na plataforma.\n' +
+      '- NÃO sugira BDI e NÃO invente cliente, endereço ou dados não informados: campos sem informação devem vir como string vazia "".\n' +
+      '- Retorne APENAS o bloco JSON completo (não cortado), na estrutura especificada.'
+
     const result = $ai.agent('conce-budget-agent').chat({
       user_id: userId,
       conversation_id: body.conversation_id || null,
@@ -81,7 +73,7 @@ routerAdd('POST', '/backend/v1/generate-budget', (e) => {
       })
     }
     return e.json(500, {
-      error: 'Erro interno ao processar a geração com IA: ' + (err.message || String(err)),
+      error: 'Erro interno ao processar a geração com IA. Tente novamente.',
     })
   }
 })
